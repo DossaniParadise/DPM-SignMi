@@ -287,11 +287,12 @@
 
       <div id="push" class="push" hidden>
         <h3>Push to their Outlook <span class="admin-badge">IT</span></h3>
-        <p class="sub">Replaces their current signature and makes it the default for new emails, replies and forwards.</p>
+        <p class="sub">Their next new email, reply or forward uses this signature, in any Outlook. Live about a minute after you push. They need the SignMi add-in installed.</p>
         <label for="p-mailbox">Mailbox to update</label>
         <input type="email" id="p-mailbox" placeholder="name@dossaniparadise.com" />
         <p id="p-shared" class="warn" hidden>This is a shared store mailbox. Everyone who sends from it will get this signature.</p>
         <button id="p-go" class="red" type="button" disabled>Push to Outlook</button>
+        <button id="p-remove" class="secondary small-btn" type="button" disabled style="margin-top:8px;width:100%">Remove — back to their own signature</button>
         <div id="p-stat" class="pstat" aria-live="polite"></div>
       </div>
   <details id="howto">
@@ -838,6 +839,7 @@
   function validMailbox(v) { return /^[^\s@<>"]+@[^\s@<>"]+\.[a-z]{2,}$/i.test(v); }
   function updatePushState() {
     $("p-go").disabled = pushing || !current || !validMailbox($("p-mailbox").value.trim());
+    $("p-remove").disabled = pushing || !validMailbox($("p-mailbox").value.trim());
   }
 
   $("admin-toggle").addEventListener("click", function () {
@@ -922,25 +924,23 @@
       .catch(function () { return null; });
   }
 
-  $("p-go").addEventListener("click", function () {
-    if (!current || pushing) return;
-    var mailbox = $("p-mailbox").value.trim();
-    if (!validMailbox(mailbox)) return;
-    if (!window.confirm("Replace the Outlook signature for " + mailbox + " with this one, and make it their default for new emails, replies and forwards?")) return;
-
+  function runSignMi(action, mailbox) {
     var requestId = "sm-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 7);
-    var payload = b64utf8(JSON.stringify({
-      name: String(current.name || "").trim(),
-      html: renderFields(current, "{{LOGO}}"),
-      text: plainFields(current)
-    }));
-    if (payload.length > 60000) { stat('<span class="bad">This signature is too big to send.</span> Shorten it and try again.'); return; }
-
+    var inputs = { request_id: requestId, mailbox: mailbox, action: action };
+    if (action === "push") {
+      inputs.payload = b64utf8(JSON.stringify({
+        name: String(current.name || "").trim(),
+        html: renderFields(current, "{{LOGO}}"),
+        text: plainFields(current)
+      }));
+      if (inputs.payload.length > 60000) { stat('<span class="bad">This signature is too big to send.</span> Shorten it and try again.'); return; }
+    }
     pushing = true; updatePushState();
+    var started = Date.now();
     stat("Sending to GitHub…");
     gh("/actions/workflows/" + GH_WORKFLOW + "/dispatches", {
       method: "POST",
-      body: { ref: GH_BRANCH, inputs: { request_id: requestId, mailbox: mailbox, payload: payload }, return_run_details: true }
+      body: { ref: GH_BRANCH, inputs: inputs, return_run_details: true }
     }).then(function (r) {
       if (!r.ok) throw new Error(explainHttp(r));
       if (r.status === 200) {
@@ -950,23 +950,40 @@
     }).then(waitForRun).then(function (run) {
       return readResult(mailbox).then(function (res) { return { run: run, res: res }; });
     }).then(function (o) {
-      var run = o.run, res = o.res, owa = res && res.owa ? res.owa : null;
-      var fresh = res && owa && String(res.version) === requestId;
+      var run = o.run, res = o.res;
       var link = ' <a href="' + run.html_url + '" target="_blank" rel="noopener">Run log</a>';
-      if (run.conclusion !== "success" && !fresh) {
-        stat('<span class="bad">The push failed.</span> Open the run log to see why.' + link);
+      var secs = Math.round((Date.now() - started) / 1000);
+      if (run.conclusion !== "success") { stat('<span class="bad">That didn\'t go through.</span> Open the run log to see why.' + link); return; }
+      if (action === "remove") {
+        stat(res ? '<span class="mid">Finished, but the signature is still published.</span> Check the run log.' + link
+                 : '<span class="ok">Removed (' + secs + 's).</span> In about a minute, ' + esc(mailbox) + ' goes back to their own Outlook signature.' + link);
         return;
       }
-      var lines = [];
-      if (owa && fresh && owa.status === "applied") lines.push('<span class="ok">Outlook on the web and new Outlook: done.</span> It is now the default for new emails, replies and forwards.');
-      else if (owa && fresh && owa.status === "roaming") lines.push('<span class="mid">Outlook on the web and new Outlook: saved, but not visible.</span> Your Microsoft 365 tenant has roaming signatures turned on, so those apps ignore signatures set by IT. See the README.');
-      else if (owa && fresh) lines.push('<span class="bad">Outlook on the web and new Outlook: not updated.</span> ' + esc(owa.detail || "") );
-      else lines.push('<span class="mid">Finished, but the result file couldn\'t be read.</span> Check the run log.');
-      lines.push("Classic Outlook (desktop): updates the next time the SignMi agent runs on their PC (at sign-in and every 2 hours). They may need to restart Outlook once.");
-      stat("<ul><li>" + lines.join("</li><li>") + "</li></ul>" + link);
+      if (res && String(res.version) === requestId) {
+        stat('<span class="ok">Published (' + secs + 's).</span> In about a minute, the next new email, reply or forward from <strong>' + esc(mailbox) + '</strong> will use it.'
+          + '<ul><li>Already have an email open? Click <strong>SignMi → Insert my signature</strong> in it.</li>'
+          + '<li>Nothing shows? Check the SignMi add-in is installed for them (Microsoft 365 admin center → Integrated apps).</li></ul>' + link);
+      } else {
+        stat('<span class="mid">Finished, but the new signature file couldn\'t be read back.</span> Check the run log.' + link);
+      }
     }).catch(function (err) {
       stat('<span class="bad">' + esc(err && err.message ? err.message : "Something went wrong.") + "</span>");
     }).then(function () { pushing = false; updatePushState(); });
+  }
+
+  $("p-go").addEventListener("click", function () {
+    if (!current || pushing) return;
+    var mailbox = $("p-mailbox").value.trim();
+    if (!validMailbox(mailbox)) return;
+    if (!window.confirm("Use this signature for " + mailbox + " on new emails, replies and forwards?")) return;
+    runSignMi("push", mailbox);
+  });
+  $("p-remove").addEventListener("click", function () {
+    if (pushing) return;
+    var mailbox = $("p-mailbox").value.trim();
+    if (!validMailbox(mailbox)) return;
+    if (!window.confirm("Stop SignMi signatures for " + mailbox + "? They go back to their own Outlook signature.")) return;
+    runSignMi("remove", mailbox);
   });
 
   applyAdminUI();
