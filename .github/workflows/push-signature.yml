@@ -1,8 +1,8 @@
-# Started by the SignMi page ("Push to Outlook"). Sets the signature in the
-# person's Exchange Online mailbox (Outlook on the web + new Outlook) and
-# publishes it for the SignMi desktop agent (classic Outlook).
+# Started by the SignMi page. Publishes (or removes) one mailbox's signature
+# in sig/. The SignMi Outlook add-in reads it the next time that person starts
+# an email. Nothing here signs in to Exchange or changes any mailbox setting.
 name: Push signature
-run-name: "Push signature ${{ inputs.request_id }}"
+run-name: "${{ inputs.action == 'remove' && 'Remove' || 'Push' }} signature ${{ inputs.request_id }}"
 
 on:
   workflow_dispatch:
@@ -12,57 +12,51 @@ on:
         required: true
         type: string
       mailbox:
-        description: "Mailbox to update (email address)"
+        description: "Mailbox (email address)"
         required: true
         type: string
       payload:
-        description: "Base64 JSON {name, html, text} from the SignMi page"
-        required: true
+        description: "Base64 JSON {name, html, text} from the SignMi page (empty for remove)"
+        required: false
         type: string
+        default: ""
+      action:
+        description: "push or remove"
+        required: false
+        type: string
+        default: "push"
 
 permissions:
-  contents: write   # to publish sig/<hash>.json for the desktop agent
+  contents: write
 
 jobs:
-  push:
+  publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
 
-      - name: Set signature in Exchange Online
-        id: exo
+      - name: Prepare signature file
         shell: pwsh
-        # Inputs go in through env vars only, never pasted into the script text.
         env:
           REQUEST_ID: ${{ inputs.request_id }}
           MAILBOX: ${{ inputs.mailbox }}
           PAYLOAD: ${{ inputs.payload }}
+          ACTION: ${{ inputs.action }}
           ALLOWED_DOMAINS: ${{ vars.ALLOWED_DOMAINS }}
-          EXO_APP_ID: ${{ vars.EXO_APP_ID }}
-          EXO_ORGANIZATION: ${{ vars.EXO_ORGANIZATION }}
-          EXO_CERT_PFX_BASE64: ${{ secrets.EXO_CERT_PFX_BASE64 }}
-          EXO_CERT_PASSWORD: ${{ secrets.EXO_CERT_PASSWORD }}
-        run: ./scripts/Push-Signature.ps1
+        run: ./scripts/Publish-Signature.ps1
 
-      - name: Publish for desktop Outlook
-        if: steps.exo.outputs.published == 'true'
+      - name: Publish
         env:
           REQUEST_ID: ${{ inputs.request_id }}
         run: |
           git config user.name "signmi-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add sig
-          git commit -m "Signature push ${REQUEST_ID}" || { echo "Nothing to commit"; exit 0; }
+          git add -A sig
+          git commit -m "SignMi ${REQUEST_ID}" || { echo "Nothing changed"; exit 0; }
           for i in 1 2 3 4 5; do
             git pull --rebase origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}" && exit 0
             sleep $((i * 3))
           done
-          echo "::error::Could not publish the signature file after 5 tries."
-          exit 1
-
-      - name: Fail the run if Exchange was not updated
-        if: steps.exo.outputs.owa_status == 'failed'
-        run: |
-          echo "::error::Exchange Online did not accept the signature. See the 'Set signature in Exchange Online' step."
+          echo "::error::Could not publish after 5 tries."
           exit 1
